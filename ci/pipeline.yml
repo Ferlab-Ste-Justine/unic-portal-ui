@@ -1,7 +1,8 @@
 groups:
   - name: portal-ui-cypress
     jobs:
-      - run-cypress-tests  
+      - run-cypress-tests
+      - publish-test-dashboard
   - name: update-pipeline
     jobs:
       - update-pipeline
@@ -51,7 +52,7 @@ resources:
     access_key_id: "((minio.cypress-access-key))"
     secret_access_key: ((minio.cypress-secret-key))
     use_ssl: false  # Set to true if MinIO is configured with SSL
-    regexp: test-results/merged-results-.*\.xml
+    regexp: test-results/merged-results-(\d+)\.xml
 
 - name: git-portal-ui
   type: git
@@ -71,6 +72,27 @@ resources:
     branch: main
     paths: [ci]
     private_key: ((git.portal-ssh-key))
+
+# Test dashboard: the tool (main) and the branch the results are pushed to (results).
+# Only the publish-test-dashboard job reads them: if they cannot be checked, the Cypress job
+# still runs.
+- name: test-dashboard
+  type: git
+  icon: github
+  check_every: 1h
+  source:
+    uri: git@github.com:Ferlab-Ste-Justine/test-dashboard.git
+    branch: main
+    private_key: ((test-dashboard.ssh-key))
+
+- name: test-dashboard-results
+  type: git
+  icon: github
+  check_every: 1h
+  source:
+    uri: git@github.com:Ferlab-Ste-Justine/test-dashboard.git
+    branch: results
+    private_key: ((test-dashboard.ssh-key))
 
 jobs:
 - name: run-cypress-tests
@@ -236,6 +258,56 @@ jobs:
   - put: slack-alert-cypress
     params:
       attachments_file: slack-data/attachments.json
+
+- name: publish-test-dashboard
+  plan:
+  - in_parallel:
+    - get: minio-storage
+      trigger: true
+      passed: [run-cypress-tests]
+    - get: git-portal-ui
+      passed: [run-cypress-tests]
+    - get: test-dashboard
+    - get: test-dashboard-results
+
+  - task: publish-test-dashboard
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: node
+          tag: 22-bookworm
+          username: ((docker.username))
+          password: ((docker.password))
+      inputs:
+        - name: git-portal-ui
+        - name: minio-storage
+        - name: test-dashboard
+        - name: test-dashboard-results
+      outputs:
+        - name: test-dashboard-results
+      params:
+        SUITE: unic-web
+        CHECKOUT: git-portal-ui
+        RESULTS: test-dashboard-results
+        JUNIT: minio-storage/merged-results-*.xml
+      run:
+        path: bash
+        args:
+          - -c
+          - |
+            # With no results, the Cypress job uploads a text file in place of a report.
+            if ! grep -q '<testsuite' minio-storage/merged-results-*.xml; then
+              echo "No Cypress report in minio-storage: nothing to publish."
+              exit 0
+            fi
+            bash test-dashboard/ci/publish.sh
+
+  - put: test-dashboard-results
+    params:
+      repository: test-dashboard-results
+      rebase: true
 
 - name: update-pipeline
   plan:
